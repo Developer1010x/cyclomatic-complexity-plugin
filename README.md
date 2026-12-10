@@ -3,13 +3,15 @@
 ![C++: Clang plugin](https://img.shields.io/badge/C++-Clang_plugin-00599C?logo=cplusplus&logoColor=white) ![LLVM: 18](https://img.shields.io/badge/LLVM-18-262D3A?logo=llvm&logoColor=white) ![Analyses: C and C++](https://img.shields.io/badge/Analyses-C_and_C++-555555) [![License: MIT](https://img.shields.io/badge/License-MIT-2EA44F)](LICENSE)
 
 A Clang plugin that reports the [cyclomatic complexity](https://en.wikipedia.org/wiki/Cyclomatic_complexity)
-of every function defined in the file being compiled. It runs as part of a normal
-compile, so it sees exactly the code the compiler sees — after preprocessing, with
+of the functions defined in the file being compiled (lambdas excepted, see
+[Status and limits](#status-and-limits)). It runs as part of a normal compile, so
+it sees exactly the code the compiler sees — after preprocessing, with
 your real include paths and feature flags.
 
-It analyses C and C++ written for **either GCC or Clang**, including the GNU
-extensions GCC codebases rely on: statement expressions, `?:` with an omitted
-middle operand, computed `goto`, case ranges, `__typeof__` and `__attribute__`.
+It analyses C and C++ that Clang can parse, including code written for GCC that
+uses GNU extensions: statement expressions, `?:` with an omitted middle operand,
+computed `goto`, case ranges, `__typeof__` and `__attribute__`. GCC extensions
+that Clang does not implement, such as nested functions, are not supported.
 
 ## What it measures
 
@@ -21,7 +23,8 @@ M = E - N + 2P
 ```
 
 `E` edges, `N` nodes, `P` connected components. For a single function `P = 1`,
-and this reduces to an equivalent that is far cheaper to compute:
+and, when every decision is two-way, this reduces to an equivalent that is far
+cheaper to compute:
 
 ```
 M = (number of decision points) + 1
@@ -30,42 +33,53 @@ M = (number of decision points) + 1
 That equivalence is why this plugin walks the AST instead of building a CFG.
 
 **Counted as decision points:** `if`, `for`, range-`for`, `while`, `do`, each
-`case` label, `catch`, the ternary `?:`, the GNU `?:` binary form, `&&`, `||`,
-and computed `goto`.
+`case` label, `catch`, the ternary `?:`, the GNU `?:` binary form, the built-in
+`&&` and `||`, and computed `goto`.
 
 **Not counted:** the `switch` statement itself (its `case` labels are counted
 instead), `default` (it is the already-existing fall-through path), `else`
 (it adds no new path beyond its `if`), and non-logical binary operators.
 
-Lambda bodies are scored as their own functions, not folded into the enclosing
-one.
+Two counting conventions are worth knowing. Stacked labels (`case 1: case 2:`)
+count once per label, while a case range (`case 0 ... 5:`) counts once. A
+computed `goto` counts once however many labels it can reach.
 
 ## Requirements
 
-- LLVM/Clang 15 or newer, with development headers
-- CMake 3.20+
+- LLVM/Clang 15 or newer, with development headers (CMake rejects older versions)
+- CMake 3.20+, Make or another CMake build tool, and a C++17 compiler
+- A `clang` of the same major version as the LLVM the plugin is built against
+- Bash, for the two scripts
 
-On Debian/Ubuntu:
+On Debian/Ubuntu releases that package LLVM 18:
 
 ```sh
-sudo apt install llvm-18-dev libclang-18-dev clang-18 cmake
+sudo apt install llvm-18-dev libclang-18-dev clang-18 cmake g++
 ```
 
+The `clang-18` package installs the compiler as `clang-18`, not `clang`, so the
+commands below use that name.
+
 ## Build
+
+From the repository root:
 
 ```sh
 ./build.sh                  # or: LLVM_VERSION=17 ./build.sh
 ```
 
-Produces `build/CyclomaticComplexity.so`.
+Produces `build/CyclomaticComplexity.so`. `build.sh` looks for LLVM under
+`/usr/lib/llvm-<version>`; set `LLVM_DIR` and `CLANG_DIR` to the CMake package
+directories if yours is elsewhere.
 
 ## Use
 
 ```sh
-clang -fsyntax-only -fplugin=build/CyclomaticComplexity.so yourfile.c
+clang-18 -fsyntax-only -fplugin=build/CyclomaticComplexity.so yourfile.c
 ```
 
-Output is `line`, `complexity`, `name`, tab-separated:
+Output is `line`, `complexity`, `name`, tab-separated. C++ names are qualified
+(`ns::Class::method`). For example (illustrative values):
 
 ```
 12	7	process_input
@@ -75,21 +89,28 @@ Output is `line`, `complexity`, `name`, tab-separated:
 Write to a file instead of stdout:
 
 ```sh
-clang -fsyntax-only -fplugin=build/CyclomaticComplexity.so \
+clang-18 -fsyntax-only -fplugin=build/CyclomaticComplexity.so \
       -Xclang -plugin-arg-cyclomatic-complexity -Xclang -o \
       -Xclang -plugin-arg-cyclomatic-complexity -Xclang report.txt \
       yourfile.c
 ```
 
+The file is overwritten, not appended to, so give each source file its own
+report. The only other plugin argument is `-help`, which prints the usage and
+produces no report. Anything else is a compile error.
+
 ### Analysing a GCC codebase
 
 The plugin needs Clang to parse the file, but the file can be GCC-flavoured.
-Pass the same flags the GCC build uses:
+Pass the same flags the GCC build uses. The output does not include the file
+name, so run one file at a time:
 
 ```sh
-clang -fsyntax-only -std=gnu11 -D_GNU_SOURCE -I./include \
-      -fplugin=build/CyclomaticComplexity.so \
-      src/*.c
+for f in src/*.c; do
+    echo "== $f"
+    clang-18 -fsyntax-only -std=gnu11 -D_GNU_SOURCE -I./include \
+          -fplugin=build/CyclomaticComplexity.so "$f"
+done
 ```
 
 Clang accepts most GCC flags. A handful of GCC-only options (`-fanalyzer`,
@@ -98,22 +119,39 @@ some `-mabi=` values) have no Clang equivalent and must be dropped.
 ## Tests
 
 ```sh
-./run-tests.sh
+CLANG=clang-18 ./run-tests.sh
 ```
 
-Each test file carries `EXPECT: <function> <complexity>` annotations derived by
-hand. The annotation is the specification: if a test fails, work out which side
-is wrong before changing either.
+`CLANG` defaults to `clang`, and `PLUGIN` can point at a plugin outside
+`build/`. The files in `tests/` carry 15 `EXPECT: <function> <complexity>`
+annotations derived by hand. The annotation is the specification: if a test
+fails, work out which side is wrong before changing either. Only annotated
+functions are checked, and Clang's exit status is ignored.
 
 ## Status and limits
 
 - Only functions **defined in the main file** are reported. Functions from
   included headers are skipped, which is what makes the output readable.
-- Template functions are reported per instantiation, so a template used with
-  three types appears three times.
+- A function template, or a member of a class template, is reported once, from
+  the template definition, not once per instantiation.
+- **Lambdas are not scored.** A lambda gets no line of its own, and the branches
+  in its body are not added to the enclosing function either. Block (`^{ }`)
+  bodies are left out in the same way.
+- Only the function body is walked, so branches in constructor member
+  initialisers and default arguments are not counted.
+- Branches inside unevaluated operands, such as `sizeof(a && b)`, are counted.
+- For a function produced by a macro, the line number can refer to the macro
+  definition, which may be in a header.
+- If the `-o` file cannot be opened, an error is printed but the plugin does not
+  fail the compile.
 - The plugin requires Clang. It cannot load into GCC — the two have entirely
   different plugin APIs, and a GCC version would be a separate implementation
   against GIMPLE.
+
+## Documentation
+
+- [Requirements](docs/REQUIREMENTS.md)
+- [Design](docs/DESIGN.md)
 
 ## History
 
